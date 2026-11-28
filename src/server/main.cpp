@@ -1,31 +1,14 @@
-#include "AsynLogging.hpp"
-#include "Logger.hpp"
+#include <muduo/base/Logging.h>
 #include "chatserver.hpp"
 #include "chatservice.hpp"
 #include <iostream>
+#include <cstdio>
 #include <signal.h>
 #include "server/db/CommonConnectionPool.h"
 
 
 
 using namespace std;
-
-//  全局异步日志对象（日志文件以 "chatserver" 为基础名）
-tulun::AsynLogging g_asyncLog("chatserver",
-                              100 * 1024 * 1024, // 100MB 滚动
-                              3);                // 3秒刷新
-
-//  输出回调：把日志交给异步日志对象
-void asyncOutput(const std::string &msg)
-{
-    g_asyncLog.append(msg);
-}
-
-//  刷新回调
-void asyncFlush()
-{
-    g_asyncLog.flush();
-}
 
 // 处理服务器ctrl+c结束后，重置user的状态信息
 #include <atomic>
@@ -39,7 +22,6 @@ void resetHandler(int sig)
     {
         // 第一次 Ctrl+C：优雅退出
         LOG_INFO << "Received signal " << sig << ", shutting down gracefully...";
-        g_asyncLog.stop();
         ChatService::instance()->reset();
         LOG_INFO << "Server stopped";
         exit(0);
@@ -54,12 +36,11 @@ void resetHandler(int sig)
 
 int main(int argc, char **argv)
 {
+    // 输出重定向到文件时也按行刷新，避免日志滞留在缓冲区
+    setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    // 1. 启动异步日志（最先启动）
-    g_asyncLog.start();
-    tulun::Logger::setOutput(asyncOutput);
-    tulun::Logger::setFlush(asyncFlush);
-    tulun::Logger::setLogLevel(tulun::LOG_LEVEL::DEBUG); 
+    // 设置日志级别为 DEBUG
+    muduo::Logger::setLogLevel(muduo::Logger::DEBUG);
 
     ConnectionPool::getConnectionPool();
 

@@ -1,6 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include"CommonConnectionPool.h"
-#include"Logger.hpp"
+#include <muduo/base/Logging.h>
 
 // 全局默认：开启连接池（你现在项目正常运行的状态）
 bool ConnectionPool::pool_enable = true;
