@@ -13,7 +13,7 @@
 #include"friendmodel.hpp"
 #include"groupmodel.hpp"
 #include"redis.hpp"
-#include"WorkStealingThreadPool.hpp"
+#include"FixedThreadPool.hpp"
 
 using json = nlohmann::json;
 using namespace std;
@@ -73,7 +73,7 @@ public:
     void handleRedisSubscribeMessage(int,string);
 
     //获取线程池
-    tulun::WorkStealingThreadPool& getThreadPool();
+    tulun::FixedThreadPool& getThreadPool();
 
 private:
     ChatService();
@@ -102,8 +102,8 @@ private:
     //redis操作对象
     Redis _redis;
 
-    //线程池对象（工作窃取：每线程独享队列，空闲时窃取其他线程的任务）
-    tulun::WorkStealingThreadPool _threadPool;
+    //线程池对象（固定式：共享任务队列，固定 8 个线程）
+    tulun::FixedThreadPool _threadPool{500, 8};
 };
 
 #endif

@@ -343,7 +343,7 @@ chatserver/
 │   │   ├── db/                     #     MySQL 连接池头文件
 │   │   ├── model/                  #     数据模型（User/Group/Friend/Offline）
 │   │   ├── redis/                  #     Redis 封装
-│   │   └── threadpool/             #     工作窃取线程池
+│   │   └── threadpool/             #     固定线程池
 │   └── public.hpp                  #   公共常量
 ├── src/                            # 源文件
 │   ├── server/                     #   服务端
@@ -352,7 +352,8 @@ chatserver/
 │   │   ├── main.cpp                #     服务端入口
 │   │   ├── db/                     #     连接池实现
 │   │   ├── model/                  #     数据模型实现
-│   │   └── redis/                  #     Redis 实现
+│   │   ├── redis/                  #     Redis 实现
+│   │   └── threadpool/             #     固定线程池实现
 │   └── client/main.cpp             #   客户端（含长度头收发 + 交互界面）
 ├── test/                           # 测试工具
 │   ├── benchmark/                  #   压力测试工具

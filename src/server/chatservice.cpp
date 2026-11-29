@@ -204,7 +204,7 @@ void ChatService::reset()
 }
 
 // 获取线程池
-tulun::WorkStealingThreadPool& ChatService::getThreadPool()
+tulun::FixedThreadPool& ChatService::getThreadPool()
 {
     return _threadPool;
 }
