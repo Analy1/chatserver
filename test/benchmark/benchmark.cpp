@@ -1,442 +1,330 @@
-// ================================================================
-// ChatServer 压测工具
-// 测试指标: 登录 QPS、消息吞吐、延迟分布 (P50/P95/P99)
-// 协议: 4字节长度头 + JSON 消息体
-// 用法: ./benchmark [ip] [port] [num_users] [msgs_per_user]
-// ================================================================
+// 压测：50 个并发连接 -> 并发登录 -> 单聊收发 -> 统计 -> 关闭。
+//
+// 编译：
+//   cmake --build build --target benchmark
+//
+// 运行（先启动 ChatServer）：
+//   ./bin/benchmark 127.0.0.1 6000
+//
+// 前置条件：数据库里有 id 1..50、密码 123456、state='offline' 的账号。
 
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
-#include <thread>
-#include <atomic>
-#include <chrono>
-#include <cmath>
-#include <algorithm>
-#include <cstdint>
-#include <cstring>
-#include <cstdlib>
-#include <ctime>
-#include <mutex>
-#include <condition_variable>
 
-#include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include "json.hpp"
 
-using namespace std;
-using namespace chrono;
+using json = nlohmann::json;
 
-// ═════════════════════════════════════════════════════════════
-// 协议层
-// ═════════════════════════════════════════════════════════════
+// 50 个客户端
+static const int kClientCount = 50;
 
-static int sendMsg(int fd, const string &msg)
+// 测试账号密码
+static const char *kPassword = "123456";
+
+// 每个发送方发多少条单聊消息
+static const int kMessageCount = 100;
+
+// 当前微秒时间，算延迟用
+static long long nowMicroseconds()
 {
-    uint32_t be_len = htonl(static_cast<uint32_t>(msg.size()));
-    string buf;
-    buf.append(reinterpret_cast<const char *>(&be_len), sizeof(be_len));
-    buf.append(msg);
-    return send(fd, buf.data(), buf.size(), 0);
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
-static int recvn(int fd, void *buf, size_t n)
+// 发送一帧：4 字节网络序长度头 + JSON body
+static bool sendJson(int socket_fd, const json &message)
 {
-    size_t remaining = n;
-    char *p = static_cast<char *>(buf);
+    const std::string body = message.dump();
+    uint32_t network_length = htonl(static_cast<uint32_t>(body.size()));
+
+    std::string frame(reinterpret_cast<const char *>(&network_length), 4);
+    frame += body;
+
+    size_t sent = 0;
+    while (sent < frame.size())
+    {
+        ssize_t n = send(socket_fd, frame.data() + sent, frame.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0)
+        {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// 连接服务器，返回 socket
+static int connectServer(const std::string &server_ip, int server_port)
+{
+    int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    sockaddr_in server_address{};
+    server_address.sin_family = AF_INET;
+    server_address.sin_port = htons(static_cast<uint16_t>(server_port));
+    inet_pton(AF_INET, server_ip.c_str(), &server_address.sin_addr);
+
+    connect(socket_fd,
+            reinterpret_cast<sockaddr *>(&server_address),
+            sizeof(server_address));
+
+    return socket_fd;
+}
+
+// 排序后取第 ceil(percent% × 样本数) 个值，返回毫秒
+static double percentileMs(const std::vector<long long> &sorted_latencies, int percent)
+{
+    size_t rank = (static_cast<size_t>(percent) * sorted_latencies.size() + 99) / 100;
+    return sorted_latencies[rank - 1] / 1000.0;
+}
+
+int main(int argc, char **argv)
+{
+    const std::string server_ip = (argc > 1) ? argv[1] : "127.0.0.1";
+    const int server_port = (argc > 2) ? std::atoi(argv[2]) : 6000;
+
+    // sockets：50 个连接
+    std::vector<int> sockets;
+    for (int i = 0; i < kClientCount; ++i)
+    {
+        sockets.push_back(connectServer(server_ip, server_port));
+    }
+
+    std::cout << "已连接: " << sockets.size() << " / " << kClientCount << std::endl;
+
+    // send_times_us：每个 socket 发出登录请求的时间
+    std::vector<long long> send_times_us(static_cast<size_t>(kClientCount));
+
+    // latencies：登录耗时，排序后算分位数
+    std::vector<long long> latencies;
+
+    // success_count：成功收到登录响应的数量
+    long long success_count = 0;
+
+    // 计时开始，发 50 个登录请求
+    auto benchmark_start_time = std::chrono::steady_clock::now();
+
+    for (int i = 0; i < kClientCount; ++i)
+    {
+        json login_request;
+        login_request["msgid"] = 1;
+        login_request["id"] = i + 1;
+        login_request["password"] = kPassword;
+
+        send_times_us[i] = nowMicroseconds();
+        sendJson(sockets[i], login_request);
+    }
+
+    // poll_fds：每个 socket 一个 pollfd，下标和 sockets 一一对应
+    std::vector<pollfd> poll_fds(static_cast<size_t>(kClientCount));
+    for (int i = 0; i < kClientCount; ++i)
+    {
+        poll_fds[i].fd = sockets[i];
+        poll_fds[i].events = POLLIN;
+    }
+
+    // remaining：还没收到登录响应的 socket 数量
+    int remaining = kClientCount;
+
+    // poll 收 50 个响应，收满为止
     while (remaining > 0)
     {
-        int ret = recv(fd, p, remaining, 0);
-        if (ret <= 0) return ret;
-        p += ret;
-        remaining -= ret;
-    }
-    return static_cast<int>(n);
-}
+        poll(poll_fds.data(), poll_fds.size(), 1000);
 
-// ═════════════════════════════════════════════════════════════
-// 配置
-// ═════════════════════════════════════════════════════════════
-
-struct Config
-{
-    string ip = "127.0.0.1";
-    uint16_t port = 6000;
-    int num_users = 50;
-    int msgs_per_user = 100;
-    int warmup_sec = 2;
-};
-
-static Config g_cfg;
-
-// ═════════════════════════════════════════════════════════════
-// 延迟统计
-// ═════════════════════════════════════════════════════════════
-
-struct LatencyStats
-{
-    vector<double> samples;
-    mutex mtx;
-
-    void add(double ms)
-    {
-        lock_guard<mutex> lock(mtx);
-        samples.push_back(ms);
-    }
-
-    void report(const string &phase)
-    {
-        if (samples.empty()) { cout << "  " << phase << ": 无样本" << endl; return; }
-        sort(samples.begin(), samples.end());
-        size_t n = samples.size();
-        double sum = 0;
-        for (auto v : samples) sum += v;
-        cout << "  " << phase << ":" << endl;
-        cout << "    样本数: " << n << endl;
-        cout << "    平均:   " << (sum / n) << " ms" << endl;
-        cout << "    最小:   " << samples.front() << " ms" << endl;
-        cout << "    最大:   " << samples.back() << " ms" << endl;
-        cout << "    P50:    " << samples[n / 2] << " ms" << endl;
-        cout << "    P95:    " << samples[static_cast<size_t>(n * 0.95)] << " ms" << endl;
-        cout << "    P99:    " << samples[static_cast<size_t>(n * 0.99)] << " ms" << endl;
-    }
-};
-
-// ═════════════════════════════════════════════════════════════
-// TCP 连接
-// ═════════════════════════════════════════════════════════════
-
-static int tcp_connect(const string &ip, uint16_t port)
-{
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = inet_addr(ip.c_str());
-    if (connect(fd, (sockaddr *)&addr, sizeof(addr)) < 0)
-    {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-// ═════════════════════════════════════════════════════════════
-// 虚拟用户
-// ═════════════════════════════════════════════════════════════
-
-struct VirtualUser
-{
-    int fd = -1;
-    int userid = 0;
-    string name;
-    double login_latency_ms = 0;
-    vector<double> send_latencies;
-    LatencyStats e2e_latency;         // 端到端延迟（发送者 → 接收者）
-    atomic<int> recv_count{0};
-    thread recv_thread;
-
-    ~VirtualUser()
-    {
-        if (recv_thread.joinable())
+        for (int i = 0; i < kClientCount; ++i)
         {
-            if (fd >= 0) close(fd);
-            fd = -1;
-            recv_thread.join();
-        }
-        else if (fd >= 0)
-        {
-            close(fd);
+            if ((poll_fds[i].revents & POLLIN) == 0)
+            {
+                continue;
+            }
+
+            // 登录阶段服务端只会返回 ACK，读一次即可
+            char response_buffer[4096] = {0};
+            recv(sockets[i], response_buffer, sizeof(response_buffer) - 1, 0);
+
+            // 前 4 字节是长度头，跳过它，解析后面的 JSON
+            uint32_t network_length = 0;
+            memcpy(&network_length, response_buffer, 4);
+            uint32_t body_length = ntohl(network_length);
+
+            json login_response = json::parse(response_buffer + 4,
+                                              response_buffer + 4 + body_length);
+
+            // 延迟 = 收到响应 - 发出请求
+            latencies.push_back(nowMicroseconds() - send_times_us[i]);
+            ++success_count;
+            --remaining;
+
+            // 这个 socket 已经收完，不再监听
+            poll_fds[i].fd = -1;
         }
     }
 
-    // 注册
-    bool reg()
+    // 计时结束
+    auto benchmark_end_time = std::chrono::steady_clock::now();
+
+    // 总耗时（秒）
+    double total_elapsed_seconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            benchmark_end_time - benchmark_start_time)
+            .count() /
+        1000000.0;
+
+    // QPS = 成功数 / 总耗时
+    double login_qps = success_count / total_elapsed_seconds;
+
+    // 排序后算分位数
+    std::sort(latencies.begin(), latencies.end());
+
+    std::cout << "成功: " << success_count << " / " << kClientCount << std::endl;
+    std::cout << "总耗时: " << total_elapsed_seconds * 1000.0 << " ms" << std::endl;
+    std::cout << "登录 QPS: " << login_qps << std::endl;
+    std::cout << "延迟(ms): 最小 " << latencies.front() / 1000.0
+              << " / P50 " << percentileMs(latencies, 50)
+              << " / P95 " << percentileMs(latencies, 95)
+              << " / 最大 " << latencies.back() / 1000.0 << std::endl;
+
+    // ==================== 单聊阶段 ====================
+    // 前 25 个发送，后 25 个接收，一一配对
+    int sender_count = kClientCount / 2;
+    int receiver_count = kClientCount / 2;
+
+    // receiver_poll_fds：只监听 25 个接收方
+    std::vector<pollfd> receiver_poll_fds(static_cast<size_t>(receiver_count));
+    for (int i = 0; i < receiver_count; ++i)
     {
-        name = "bench_" + to_string(rand() % 100000 + 1);
-        string msg = R"({"msgid":4,"name":")" + name + R"(","password":"123456"})";
-        if (sendMsg(fd, msg) < 0) return false;
-
-        int32_t be_len;
-        if (recvn(fd, &be_len, sizeof(be_len)) <= 0) return false;
-        int32_t len = ntohl(be_len);
-        string buf(len, 0);
-        if (recvn(fd, &buf[0], len) <= 0) return false;
-
-        auto pos = buf.find("\"id\":");
-        if (pos == string::npos) return false;
-        userid = atoi(buf.c_str() + pos + 5);
-        return userid > 0;
+        receiver_poll_fds[i].fd = sockets[sender_count + i];
+        receiver_poll_fds[i].events = POLLIN;
     }
 
-    // 登录
-    bool login()
+    // receiver_buffers：每个接收方的接收缓冲（多条消息可能粘在一起）
+    std::vector<std::string> receiver_buffers(static_cast<size_t>(receiver_count));
+
+    // received_per_receiver：每个接收方已经收到多少条
+    std::vector<int> received_per_receiver(static_cast<size_t>(receiver_count), 0);
+
+    // chat_latencies：每条消息的延迟
+    std::vector<long long> chat_latencies;
+
+    // received_messages / expected_messages：已收到 / 应收到的消息总数
+    int received_messages = 0;
+    int expected_messages = sender_count * kMessageCount;
+
+    // 计时开始，25 个发送方各发 100 条
+    auto chat_start_time = std::chrono::steady_clock::now();
+
+    for (int sender = 0; sender < sender_count; ++sender)
     {
-        string msg = R"({"msgid":1,"id":)" + to_string(userid) + R"(,"password":"123456"})";
-        auto t1 = high_resolution_clock::now();
-        if (sendMsg(fd, msg) < 0) return false;
+        for (int sequence = 1; sequence <= kMessageCount; ++sequence)
+        {
+            json chat_message;
+            chat_message["msgid"] = 6;
+            chat_message["id"] = sender + 1;
+            chat_message["toid"] = sender_count + sender + 1;
+            chat_message["name"] = "bench";
+            chat_message["msg"] = "hello";
+            chat_message["send_time_us"] = nowMicroseconds();
 
-        int32_t be_len;
-        if (recvn(fd, &be_len, sizeof(be_len)) <= 0) return false;
-        int32_t len = ntohl(be_len);
-        string buf(len, 0);
-        if (recvn(fd, &buf[0], len) <= 0) return false;
-        auto t2 = high_resolution_clock::now();
-
-        login_latency_ms = duration<double, milli>(t2 - t1).count();
-        return (buf.find("\"errno\":0") != string::npos);
+            sendJson(sockets[sender], chat_message);
+        }
     }
 
-    // 发送单聊消息（嵌入时间戳用于端到端延迟测量）
-    bool sendOneChat(int toid, const string &content, bool warmup)
+    // poll 25 个接收方，把消息读完
+    while (received_messages < expected_messages)
     {
-        auto now = duration_cast<microseconds>(
-            high_resolution_clock::now().time_since_epoch()).count();
-        string msg = R"({"msgid":6,"id":)" + to_string(userid) +
-                     R"(,"toid":)" + to_string(toid) +
-                     R"(,"name":")" + name +
-                     R"(","msg":")" + content +
-                     R"(","time":"00:00:00","_ts":)" + to_string(now) + "}";
-        auto t1 = high_resolution_clock::now();
-        if (sendMsg(fd, msg) < 0) return false;
-        auto t2 = high_resolution_clock::now();
-        if (!warmup)
-            send_latencies.push_back(duration<double, milli>(t2 - t1).count());
-        return true;
-    }
+        poll(receiver_poll_fds.data(), receiver_poll_fds.size(), 1000);
 
-    // 启动接收线程（解析 _ts 时间戳，测量端到端延迟）
-    void startRecvLoop()
-    {
-        recv_thread = thread([this]() {
-            while (fd >= 0)
+        for (int i = 0; i < receiver_count; ++i)
+        {
+            if ((receiver_poll_fds[i].revents & POLLIN) == 0)
             {
-                int32_t be_len;
-                int ret = recvn(fd, &be_len, sizeof(be_len));
-                if (ret <= 0) return;
-                int32_t len = ntohl(be_len);
-                string buf(len, 0);
-                if (recvn(fd, &buf[0], len) <= 0) return;
-
-                recv_count++;
-
-                // 从 JSON 中提取 _ts 字段（简单字符串搜索，无需 JSON 库）
-                auto ts_pos = buf.find("\"_ts\":");
-                if (ts_pos == string::npos) continue;
-
-                // 跳过 "_ts":（6 个字符），到达数字
-                ts_pos += 6;
-                long long send_ts = atoll(buf.c_str() + ts_pos);
-
-                auto now = duration_cast<microseconds>(
-                    high_resolution_clock::now().time_since_epoch()).count();
-                double e2e_ms = (now - send_ts) / 1000.0;
-                e2e_latency.add(e2e_ms);
+                continue;
             }
-        });
-    }
-};
 
-// ═════════════════════════════════════════════════════════════
-// 阶段1: 注册
-// ═════════════════════════════════════════════════════════════
+            char chunk[4096] = {0};
+            ssize_t received_bytes = recv(sockets[sender_count + i],
+                                           chunk,
+                                           sizeof(chunk) - 1,
+                                           0);
 
-static vector<VirtualUser *> phase_registration(vector<VirtualUser> &users)
-{
-    cout << "\n════════ 阶段1: 注册 ════════" << endl;
-    cout << "  目标: " << g_cfg.num_users << " 用户" << endl;
+            receiver_buffers[i].append(chunk, static_cast<size_t>(received_bytes));
 
-    auto t1 = high_resolution_clock::now();
-    int succ = 0;
-    vector<VirtualUser *> online;
-
-    for (int i = 0; i < g_cfg.num_users; i++)
-    {
-        auto &u = users[i];
-        u.fd = tcp_connect(g_cfg.ip, g_cfg.port);
-        if (u.fd < 0) { cerr << "  [失败] " << i << " 连接" << endl; continue; }
-        if (!u.reg()) { cerr << "  [失败] " << i << " 注册" << endl; close(u.fd); u.fd = -1; continue; }
-        succ++;
-        online.push_back(&u);
-        if (succ % 10 == 0) cout << "  已注册 " << succ << "/" << g_cfg.num_users << endl;
-    }
-    auto t2 = high_resolution_clock::now();
-    double sec = duration<double>(t2 - t1).count();
-    cout << "  完成: " << succ << "/" << g_cfg.num_users << " 成功" << endl;
-    cout << "  耗时: " << sec << " 秒" << endl;
-    cout << "  注册 QPS: " << (sec > 0 ? succ / sec : 0) << endl;
-    return online;
-}
-
-// ═════════════════════════════════════════════════════════════
-// 阶段2: 并发登录
-// ═════════════════════════════════════════════════════════════
-
-static double phase_login(vector<VirtualUser *> &users)
-{
-    cout << "\n════════ 阶段2: 并发登录 ════════" << endl;
-    cout << "  目标: " << users.size() << " 用户" << endl;
-
-    atomic<int> succ{0}, fail{0};
-    LatencyStats lat;
-
-    // 发令枪：线程先全部创建并就位，等主线程统一发令后才发登录请求。
-    // 这样计时窗口内只有"请求 → 响应"，不含线程创建开销，也避免先创建的线程提前起跑。
-    mutex gateMutex;
-    condition_variable gateCv;
-    int ready = 0;
-    bool go = false;
-
-    vector<thread> threads;
-    threads.reserve(users.size());
-    for (auto *u : users)
-        threads.emplace_back([u, &succ, &fail, &lat, &gateMutex, &gateCv, &ready, &go]() {
+            size_t offset = 0;
+            while (receiver_buffers[i].size() - offset >= 4)
             {
-                unique_lock<mutex> lock(gateMutex);
-                ++ready;
-                gateCv.notify_all();
-                gateCv.wait(lock, [&go]() { return go; });  // 等发令
-            }
-            if (u->login()) { succ++; lat.add(u->login_latency_ms); }
-            else fail++;
-        });
+                uint32_t network_length = 0;
+                memcpy(&network_length, receiver_buffers[i].data() + offset, 4);
+                uint32_t body_length = ntohl(network_length);
 
-    // 等所有线程就位，再统一发令并开始计时
-    {
-        unique_lock<mutex> lock(gateMutex);
-        gateCv.wait(lock, [&ready, &users]() { return ready == static_cast<int>(users.size()); });
-    }
-    auto t1 = high_resolution_clock::now();
-    {
-        lock_guard<mutex> lock(gateMutex);
-        go = true;
-    }
-    gateCv.notify_all();
-
-    for (auto &t : threads) t.join();
-
-    auto t2 = high_resolution_clock::now();
-    double sec = duration<double>(t2 - t1).count();
-    cout << "  成功: " << succ.load() << "/" << (succ.load() + fail.load()) << endl;
-    cout << "  耗时: " << sec << " 秒" << endl;
-    cout << "  登录 QPS: " << (sec > 0 ? succ.load() / sec : 0) << endl;
-    lat.report("登录延迟");
-    return (sec > 0 ? succ.load() / sec : 0);
-}
-
-// ═════════════════════════════════════════════════════════════
-// 阶段3: 消息发送
-// ═════════════════════════════════════════════════════════════
-
-static double phase_messaging(vector<VirtualUser *> &users)
-{
-    int n = static_cast<int>(users.size());
-    if (n < 2) { cout << "\n  消息测试: 需要 >=2 用户，跳过" << endl; return 0; }
-
-    cout << "\n════════ 阶段3: 消息 ════════" << endl;
-    cout << "  用户 i -> 用户 (i+1)%n" << endl;
-    cout << "  每用户 " << g_cfg.msgs_per_user << " 条" << endl;
-
-    for (auto *u : users) u->startRecvLoop();
-    this_thread::sleep_for(chrono::milliseconds(500));
-
-    cout << "  预热 " << g_cfg.warmup_sec << " 秒..." << endl;
-    for (int i = 0; i < min(5, g_cfg.msgs_per_user); i++)
-    {
-        for (int j = 0; j < n; j++)
-            users[j]->sendOneChat(users[(j + 1) % n]->userid, "warmup", true);
-        this_thread::sleep_for(chrono::milliseconds(10));
-    }
-    this_thread::sleep_for(chrono::seconds(g_cfg.warmup_sec));
-
-    // 重置接收计数，排除预热消息
-    for (auto *u : users) u->recv_count.store(0);
-
-    cout << "  发送中..." << endl;
-    atomic<long> total_sends{0}, send_fails{0};
-    auto t1 = high_resolution_clock::now();
-    {
-        vector<thread> senders;
-        for (int i = 0; i < n; i++)
-            senders.emplace_back([i, n, &users, &total_sends, &send_fails]() {
-                int target = (i + 1) % n;
-                for (int k = 0; k < g_cfg.msgs_per_user; k++)
+                // 数据还没到齐，保留缓冲区等下一次读
+                if (receiver_buffers[i].size() - offset - 4 < body_length)
                 {
-                    string c = "m" + to_string(i) + "_" + to_string(k);
-                    if (users[i]->sendOneChat(users[target]->userid, c, false))
-                        total_sends++;
-                    else
-                        send_fails++;
+                    break;
                 }
-            });
-        for (auto &t : senders) t.join();
-    }
-    auto t2 = high_resolution_clock::now();
-    double sec = duration<double>(t2 - t1).count();
 
-    LatencyStats slat, elat;
-    for (auto *u : users)
+                std::string body = receiver_buffers[i].substr(offset + 4, body_length);
+                offset += 4 + body_length;
+
+                json chat_message = json::parse(body);
+
+                // 延迟 = 现在 - 发送方写入的发送时间
+                chat_latencies.push_back(nowMicroseconds() - chat_message.value("send_time_us", 0LL));
+                ++received_messages;
+                ++received_per_receiver[i];
+
+                if (received_per_receiver[i] >= kMessageCount)
+                {
+                    receiver_poll_fds[i].fd = -1; // 这个接收方收满了
+                    break;
+                }
+            }
+
+            receiver_buffers[i].erase(0, offset);
+        }
+    }
+
+    // 单聊计时结束
+    auto chat_end_time = std::chrono::steady_clock::now();
+
+    // 单聊总耗时（秒）
+    double chat_elapsed_seconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            chat_end_time - chat_start_time)
+            .count() /
+        1000000.0;
+
+    // 单聊 QPS = 收到消息数 / 总耗时
+    double chat_qps = received_messages / chat_elapsed_seconds;
+
+    // 排序后算分位数
+    std::sort(chat_latencies.begin(), chat_latencies.end());
+
+    std::cout << std::endl;
+    std::cout << "单聊发送: " << expected_messages << std::endl;
+    std::cout << "单聊接收: " << received_messages << std::endl;
+    std::cout << "单聊 QPS: " << chat_qps << std::endl;
+    std::cout << "单聊延迟(ms): 最小 " << chat_latencies.front() / 1000.0
+              << " / P50 " << percentileMs(chat_latencies, 50)
+              << " / P95 " << percentileMs(chat_latencies, 95)
+              << " / P99 " << percentileMs(chat_latencies, 99)
+              << " / 最大 " << chat_latencies.back() / 1000.0 << std::endl;
+
+    // 关闭全部连接
+    for (int socket_fd : sockets)
     {
-        for (auto v : u->send_latencies)
-            slat.add(v);
-        // 合并 e2e 延迟
-        lock_guard<mutex> lock(u->e2e_latency.mtx);
-        for (auto v : u->e2e_latency.samples)
-            elat.add(v);
+        close(socket_fd);
     }
 
-    this_thread::sleep_for(chrono::seconds(5));
-    long total_recv = 0;
-    for (auto *u : users) total_recv += u->recv_count.load();
-
-    double qps = total_sends.load() / sec;
-    cout << "  发送: " << total_sends.load() << " / 失败: " << send_fails.load() << endl;
-    cout << "  耗时: " << sec << " 秒" << endl;
-    cout << "  吞吐: " << qps << " msg/s" << endl;
-    slat.report("发送延迟（本地 send()）");
-    elat.report("端到端延迟（发送→接收）");
-    cout << "  接收: " << total_recv << " / 期望: " << n * g_cfg.msgs_per_user << endl;
-    cout << "  送达率: " << (n * g_cfg.msgs_per_user > 0
-        ? 100.0 * total_recv / (n * g_cfg.msgs_per_user) : 0) << "%" << endl;
-
-    for (auto *u : users) if (u->recv_thread.joinable()) u->recv_thread.detach();
-    return qps;
-}
-
-// ═════════════════════════════════════════════════════════════
-// 主函数
-// ═════════════════════════════════════════════════════════════
-
-int main(int argc, char *argv[])
-{
-    if (argc >= 2) g_cfg.ip = argv[1];
-    if (argc >= 3) g_cfg.port = static_cast<uint16_t>(atoi(argv[2]));
-    if (argc >= 4) g_cfg.num_users = atoi(argv[3]);
-    if (argc >= 5) g_cfg.msgs_per_user = atoi(argv[4]);
-
-    srand(static_cast<unsigned>(time(nullptr)));
-
-    cout << "╔══════════════════════════════════════╗" << endl;
-    cout << "║    ChatServer 压力测试工具           ║" << endl;
-    cout << "╚══════════════════════════════════════╝" << endl;
-    cout << "服务器: " << g_cfg.ip << ":" << g_cfg.port << endl;
-    cout << "用户数: " << g_cfg.num_users << endl;
-    cout << "每用户消息: " << g_cfg.msgs_per_user << endl;
-
-    vector<VirtualUser> users(g_cfg.num_users);
-    auto online = phase_registration(users);
-    if (online.empty()) { cerr << "无注册用户，退出" << endl; return 1; }
-
-    double login_qps = phase_login(online);
-    double msg_qps = phase_messaging(online);
-
-    cout << "\n════════ 汇总 ════════" << endl;
-    cout << "  配置: " << g_cfg.num_users << " 用户 x " << g_cfg.msgs_per_user << " 消息" << endl;
-    cout << "  登录 QPS: " << login_qps << endl;
-    cout << "  消息吞吐: " << msg_qps << " msg/s" << endl;
-    cout << "════════════════════════" << endl;
     return 0;
 }
